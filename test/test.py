@@ -66,11 +66,11 @@ async def reset_dut(dut):
     await ClockCycles(dut.clk, 3)
 
 
-async def init_nonce_and_key(dut, nonce: bytes, key: bytes):
+async def init_nonce_and_key(dut, nonce: bytes, key: bytes, decrypt: bool = False):
     # 1. Wait for ready_for_nonce (bit 0)
     await wait_status_bit(dut, 0x01)
     await write_buffer_bytes(dut, nonce)
-    await write_byte(dut, 0x10, 0x01)  # load = 1
+    await write_byte(dut, 0x10, 0x81 if decrypt else 0x01)  # bit[7]=decrypt, bit[0]=load
 
     # 2. Wait for ready_for_key (bit 1)
     await wait_status_bit(dut, 0x02)
@@ -206,4 +206,41 @@ async def test_ascon_aead_suite(dut):
     assert tag == bytes.fromhex("6b2715b67ad33d590a919505390cdcd9"), f"Test 5 Tag mismatch: {tag.hex()}"
     dut._log.info(f"  [PASS] Test 5 CT0={ct0.hex()} CT1={ct1[:11].hex()} TAG={tag.hex()}")
 
-    dut._log.info("All Ascon-AEAD128 (RTL2) Cocotb tests PASSED!")
+    # ------------------------------------------------------------------------
+    # Test 6: Decrypt 1-Block AD (8B) + 1-Block CT (5B) + Tag Match
+    # ------------------------------------------------------------------------
+    dut._log.info("Running Test 6: Decrypt 1-Block AD (8B) + 1-Block CT (5B)...")
+    await init_nonce_and_key(dut, nonce=n1, key=k1, decrypt=True)
+    await send_ad_block(dut, bytes.fromhex("a0a1a2a3a4a5a6a7"), length=8, is_last=True)
+    pt0 = await send_pt_and_read_ct(dut, bytes.fromhex("5677c65432"), length=5, is_last=True)
+    tag = await finalize_and_read_tag(dut, k1)
+    assert pt0[:5] == bytes.fromhex("b0b1b2b3b4"), f"Test 6 PT mismatch: {pt0.hex()}"
+    assert tag == bytes.fromhex("3b789933da4f8d922fa7fa9ad33dbbf5"), f"Test 6 Tag mismatch: {tag.hex()}"
+    dut._log.info(f"  [PASS] Test 6 PT={pt0[:5].hex()} TAG={tag.hex()}")
+
+    # ------------------------------------------------------------------------
+    # Test 7: Decrypt 1-Block AD (4B) + 2-Block CT (16B + 11B) + Tag Match
+    # ------------------------------------------------------------------------
+    dut._log.info("Running Test 7: Decrypt 1-Block AD (4B) + 2-Block CT (16B + 11B)...")
+    await init_nonce_and_key(dut, nonce=n5, key=k5, decrypt=True)
+    await send_ad_block(dut, bytes.fromhex("deadbeef"), length=4, is_last=True)
+    pt0 = await send_pt_and_read_ct(dut, bytes.fromhex("6b77b8a8e2fe70b1ac8981540eabdffc"), length=0, is_last=False)
+    pt1 = await send_pt_and_read_ct(dut, bytes.fromhex("720dd0e8b551e353766fa7"), length=11, is_last=True)
+    tag = await finalize_and_read_tag(dut, k5)
+    assert pt0 == bytes.fromhex("00112233445566778899aabbccddeeff"), f"Test 7 PT[0] mismatch: {pt0.hex()}"
+    assert pt1[:11] == bytes.fromhex("ffeeddccbbaa9988776655"), f"Test 7 PT[1] mismatch: {pt1.hex()}"
+    assert tag == bytes.fromhex("6b2715b67ad33d590a919505390cdcd9"), f"Test 7 Tag mismatch: {tag.hex()}"
+    dut._log.info(f"  [PASS] Test 7 PT0={pt0.hex()} PT1={pt1[:11].hex()} TAG={tag.hex()}")
+
+    # ------------------------------------------------------------------------
+    # Test 8: Negative Test — Tampered Ciphertext Must Produce Mismatched Tag
+    # ------------------------------------------------------------------------
+    dut._log.info("Running Test 8: Negative tampered-ciphertext tag mismatch...")
+    await init_nonce_and_key(dut, nonce=n1, key=k1, decrypt=True)
+    await send_ad_block(dut, bytes.fromhex("a0a1a2a3a4a5a6a7"), length=8, is_last=True)
+    await send_pt_and_read_ct(dut, bytes.fromhex("5677c65433"), length=5, is_last=True)
+    tag = await finalize_and_read_tag(dut, k1)
+    assert tag != bytes.fromhex("3b789933da4f8d922fa7fa9ad33dbbf5"), "Test 8 tampered CT unexpectedly matched tag"
+    dut._log.info("  [PASS] Test 8 tampered CT produced mismatched tag")
+
+    dut._log.info("All Ascon-AEAD128 (RTL2 Encrypt+Decrypt) Cocotb tests PASSED!")
